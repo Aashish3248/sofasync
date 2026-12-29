@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sofa Sync: watch together</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#1d1830;--panel:#2a2344;--ink:#f3efff;--mute:#b3a9d1;--accent:#ffc24b;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.4 'Bricolage Grotesque',system-ui,sans-serif}
+header{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:10px 16px;border-bottom:3px solid var(--accent)}
+h1{margin:0;font-size:24px}h2{font-size:15px;margin:0}
+#status{flex:1;color:var(--mute)}
+main{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:16px;padding:16px}
+@media(max-width:800px){main{grid-template-columns:minmax(0,1fr)}}
+button,input,select{font:inherit;color:inherit;background:var(--panel);border:1px solid #51477a;border-radius:6px;padding:7px 11px}
+button{cursor:pointer}button[aria-pressed=true]{background:var(--accent);color:#1d1830}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#stage{position:relative;aspect-ratio:16/9;background:#000;overflow:hidden}
+#player,#player>div,#player iframe,#player video{width:100%;height:100%;border:0}
+#empty{position:absolute;inset:45% 0 auto;text-align:center;margin:0}
+form,.bar{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}
+form input{flex:1;min-width:0}
+#tiles{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+#tiles video{width:220px;max-width:100%;background:#000;border-radius:6px}
+aside{display:flex;flex-direction:column;gap:8px}
+ol{margin:0;padding-left:22px;max-height:200px;overflow:auto}
+li button{padding:3px 8px;margin:2px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle}
+li.now button{border-color:var(--accent)}
+#log{height:240px;overflow:auto;background:var(--panel);border-radius:6px;padding:8px;overflow-wrap:anywhere}
+#fx span{position:absolute;bottom:0;font-size:40px;animation:up 2.5s forwards;pointer-events:none}
+@keyframes up{to{bottom:80%;opacity:0}}
+dialog{background:var(--panel);color:var(--ink);border:2px solid var(--accent);border-radius:10px}
+</style>
+<header><h1>Sofa Sync</h1><span id="status">Connecting…</span><button id="invite">Copy invite link</button></header>
+<dialog id="lobby"><h2>What should friends call you?</h2><form method="dialog"><input id="nameIn" maxlength="24" placeholder="Your name"><button>Join room</button></form></dialog>
+<main>
+<section>
+<div id="stage"><div id="player"></div><p id="empty">Paste a video link below to start.</p><div id="fx"></div></div>
+<form id="addF"><input id="url" type="url" required placeholder="YouTube, Vimeo, MP4 or HLS link"><button>Add to playlist</button></form>
+<div class="bar">
+<button data-share="mic">Mic</button><button data-share="cam">Camera</button><button data-share="screen">Share screen</button>
+<select id="rate" aria-label="Speed"><option value="0.5">0.5×</option><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select>
+<span id="emo"></span>
+</div>
+<div class="bar"><label>Room color <input type="color" id="color"></label><label><input type="checkbox" id="lock"> Only the host controls playback</label></div>
+<div id="tiles"></div>
+</section>
+<aside>
+<h2>Playlist</h2><ol id="list"></ol>
+<h2>In the room</h2><div id="people"></div>
+<div id="log" aria-live="polite"></div>
+<form id="chatF"><input id="msg" maxlength="500" placeholder="Say something" aria-label="Message"><button>Send</button></form>
+</aside>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@vimeo/player@2.24.0/dist/player.min.js"></script>
+<script src="https://www.youtube.com/iframe_api"></script>
+<script>
+const $=s=>document.querySelector(s), el=(t,x)=>{const e=document.createElement(t);if(x!=null)e.textContent=x;return e};
+const mem={get(k){try{return JSON.parse(localStorage.getItem(k))}catch{return null}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch{}}};
+const status=t=>$('#status').textContent=t;
+let room=location.hash.slice(1);
+if(!/^ss-[a-z0-9]{12}$/.test(room)){
+  room='ss-'+Array.from(crypto.getRandomValues(new Uint8Array(12)),b=>(b%36).toString(36)).join('');
+  mem.set('own:'+room,1);history.replaceState(null,'','#'+room);
+}
+onhashchange=()=>location.reload();
+const host=!!mem.get('own:'+room), conns=new Map(), mine={}, calls={}, EMOJI=['😂','😮','❤️','👏','🔥'], KINDS=['mic','cam','screen'];
+let S=(host&&mem.get('room:'+room))||{list:[],cur:0,playing:false,time:0,rate:1,lock:false,color:'#ffc24b'};
+S.playing=false;
+let at=Date.now(), names={}, me, peer, up, P, kill, loaded='', quiet=0, last={};
+const pos=()=>S.time+(S.playing?(Date.now()-at)/1000*S.rate:0);
+
+/* Networking: the room creator is the source of truth */
+function emit(m){conns.forEach(c=>c.send(m));recv(m)}
+function push(){S.time=pos();at=Date.now();mem.set('room:'+room,S);emit({k:'state',s:S,names})}
+function act(a,v){
+  if(host){if(peer?.open)handle(a,v,peer.id);return}
+  if(!up?.open)return;
+  if(a==='sync'&&!S.lock){Object.assign(S,v);at=Date.now()}
+  up.send({a,v});
+}
+function handle(a,v,from){
+  if(a==='chat')return emit({k:'chat',name:names[from],text:String(v).slice(0,500)});
+  if(a==='react')return EMOJI.includes(v)&&emit({k:'react',v});
+  if(a==='stop')return KINDS.includes(v)&&emit({k:'stop',id:from+v});
+  const boss=from===peer.id;
+  if(S.lock&&!boss)return push();
+  S.time=pos();at=Date.now();
+  if(a==='add'&&/^https?:\/\//i.test(v)){
+    const item={u:String(v),t:String(v)};S.list.push(item);
+    if(S.list.length===1)Object.assign(S,{cur:0,time:0,playing:true});
+    fetch('https://noembed.com/embed?url='+encodeURIComponent(v)).then(r=>r.json()).then(j=>{if(j.title){item.t=j.title;push()}}).catch(()=>{});
+  }
+  if((a==='pick'||(a==='next'&&v===S.cur+1))&&S.list[v])Object.assign(S,{cur:v,time:0,playing:true});
+  if(a==='del'&&S.list[v]){
+    S.list.splice(v,1);
+    if(v<S.cur)S.cur--;else if(v===S.cur){S.cur=Math.min(v,Math.max(0,S.list.length-1));S.time=0}
+  }
+  if(a==='sync'){S.playing=!!v.playing;S.time=+v.time||0}
+  if(a==='rate')S.rate=+v||1;
+  if(boss&&a==='lock')S.lock=!!v;
+  if(boss&&a==='color')S.color=v;
+  push();
+}
+function recv(m){
+  if(m.k==='state'){if(!host){S=m.s;at=Date.now()}names=m.names;render();poll();apply();ring()}
+  if(m.k==='chat'){const p=el('div');p.append(el('b',m.name+': '),m.text);$('#log').append(p);$('#log').scrollTop=1e9}
+  if(m.k==='react'){const s=el('span',m.v);s.style.left=Math.random()*85+'%';$('#fx').append(s);setTimeout(()=>s.remove(),2600)}
+  if(m.k==='stop')document.getElementById(m.id)?.remove();
+}
+function dial(){
+  up=peer.connect(room,{reliable:true,metadata:{name:me}});
+  up.on('open',()=>status('Connected'));up.on('data',recv);
+  up.on('close',()=>{status('The host left. Reconnecting…');setTimeout(dial,3000)});
+}
+function start(){
+  peer=new Peer(host?room:undefined);
+  peer.on('open',id=>{if(host){names={[id]:me};status('You are hosting. Keep this tab open.');push()}else dial()});
+  peer.on('connection',c=>{
+    if(!host)return c.close();
+    c.on('open',()=>{conns.set(c.peer,c);names[c.peer]=String(c.metadata?.name||'Guest').slice(0,24);push()});
+    c.on('data',m=>handle(m.a,m.v,c.peer));
+    c.on('close',()=>{conns.delete(c.peer);delete names[c.peer];push()});
+  });
+  peer.on('call',c=>{c.answer();c.on('stream',s=>tile(c.peer,c.metadata,s))});
+  peer.on('disconnected',()=>peer.reconnect());
+  peer.on('error',e=>{
+    if(e.type==='peer-unavailable'&&e.message.includes(room)){status('Waiting for the host to open the room…');setTimeout(dial,3000)}
+    else status(e.type==='unavailable-id'?'This room is already open in another tab. Close it and reload.':'Connection problem: '+e.type);
+  });
+}
+
+/* Players */
+function load(){
+  const item=S.list[S.cur], key=item?S.cur+item.u:'';
+  if(key===loaded)return;
+  loaded=key;kill?.();kill=P=null;$('#player').replaceChildren();$('#empty').hidden=!!item;
+  if(!item)return;
+  const u=item.u, box=el('div'), nextI=S.cur+1, done=()=>act('next',nextI);
+  $('#player').append(box);
+  const yt=u.match(/(?:youtu\.be\/|[?&]v=|\/(?:shorts|embed|live)\/)([\w-]{11})/), vm=u.match(/vimeo\.com\/(\d+)/);
+  if(yt&&/youtu/.test(u)){
+    if(!window.YT?.Player){loaded='';return}
+    const y=new YT.Player(box.appendChild(el('div')),{videoId:yt[1],width:'100%',height:'100%',playerVars:{rel:0,playsinline:1},events:{
+      onReady:()=>{if(loaded!==key)return;P={time:()=>y.getCurrentTime(),on:()=>{const s=y.getPlayerState();return s===1?true:s===3||s===0?null:false},play:()=>y.playVideo(),pause:()=>y.pauseVideo(),seek:x=>y.seekTo(x,true),rate:r=>y.setPlaybackRate(r)};apply()},
+      onStateChange:e=>{if(e.data===0)done()}}});
+    kill=()=>y.destroy();
+  }else if(vm){
+    const v=new Vimeo.Player(box,{url:u,responsive:true});let t=0,on=false;
+    v.on('timeupdate',e=>t=e.seconds);v.on('seeked',e=>t=e.seconds);v.on('play',()=>on=true);v.on('pause',()=>on=false);v.on('ended',done);
+    P={time:()=>t,on:()=>on,play:()=>v.play().catch(()=>{}),pause:()=>v.pause(),seek:x=>{t=x;v.setCurrentTime(x).catch(()=>{})},rate:r=>v.setPlaybackRate(r).catch(()=>{})};
+    kill=()=>v.destroy();
+  }else{
+    const v=el('video');v.controls=v.playsInline=true;box.append(v);let h;
+    if(/\.m3u8/i.test(u)&&Hls.isSupported()){h=new Hls();h.loadSource(u);h.attachMedia(v)}else v.src=u;
+    v.onended=done;
+    P={time:()=>v.currentTime,on:()=>!v.paused,play:()=>v.play().catch(()=>{}),pause:()=>v.pause(),seek:x=>v.currentTime=x,rate:r=>v.playbackRate=r};
+    kill=()=>{v.pause();h?.destroy()};
+  }
+}
+window.onYouTubeIframeAPIReady=()=>apply();
+function apply(){
+  load();if(!P)return;
+  const t=pos(), on=P.on();let did=false;
+  P.rate(S.rate);
+  if(Math.abs(P.time()-t)>1.2){P.seek(t);did=true}
+  if(on!==null&&on!==S.playing){S.playing?P.play():P.pause();did=true}
+  if(did)quiet=Date.now()+1500;
+}
+function poll(){
+  if(!P)return;
+  const n=Date.now(), t=P.time(), on=P.on();
+  if(on===null){last.n=n;return}
+  if(n>quiet&&last.p===P){
+    const jump=Math.abs(t-last.t-(last.on?(n-last.n)/1000*S.rate:0));
+    if((on!==last.on&&on!==S.playing)||(jump>2&&Math.abs(t-pos())>2))act('sync',{playing:on,time:t});
+  }
+  last={p:P,t,on,n};
+}
+setInterval(()=>{P?poll():apply()},500);
+setInterval(()=>{if(host&&peer?.open)push()},4000);
+
+/* Voice, camera and screen sharing */
+function tile(id,kind,stream,self){
+  let v=document.getElementById(id+kind);
+  if(!v){v=el('video');v.id=id+kind;v.dataset.peer=id;v.autoplay=v.playsInline=v.controls=true;$('#tiles').append(v)}
+  v.muted=!!self;v.srcObject=stream;
+}
+function ring(){
+  for(const k in mine)for(const id in names)if(id!==peer.id&&!calls[k+id])calls[k+id]=peer.call(id,mine[k],{metadata:k});
+}
+async function share(kind,btn){
+  if(!peer?.open)return;
+  if(mine[kind]){
+    mine[kind].getTracks().forEach(t=>t.stop());delete mine[kind];
+    for(const k in calls)if(k.startsWith(kind)){calls[k]?.close();delete calls[k]}
+    document.getElementById(peer.id+kind)?.remove();btn.setAttribute('aria-pressed',false);act('stop',kind);return;
+  }
+  try{
+    const d=navigator.mediaDevices;
+    mine[kind]=await(kind==='screen'?d.getDisplayMedia({video:true,audio:true}):d.getUserMedia({audio:true,video:kind==='cam'}));
+  }catch{return status('Could not start sharing. Check the browser permission.')}
+  mine[kind].getTracks()[0].onended=()=>mine[kind]&&share(kind,btn);
+  btn.setAttribute('aria-pressed',true);tile(peer.id,kind,mine[kind],true);ring();
+}
+
+/* Interface */
+function render(){
+  document.documentElement.style.setProperty('--accent',S.color);
+  $('#list').replaceChildren(...S.list.map((x,i)=>{
+    const li=el('li'), a=el('button',x.t), d=el('button','✕');
+    a.onclick=()=>act('pick',i);d.onclick=()=>act('del',i);d.ariaLabel='Remove';
+    if(i===S.cur)li.className='now';li.append(a,d);return li;
+  }));
+  $('#people').textContent=Object.values(names).join(', ');
+  $('#rate').value=S.rate;$('#color').value=S.color;$('#lock').checked=S.lock;
+  $('#color').disabled=$('#lock').disabled=!host;
+  document.querySelectorAll('#tiles video').forEach(v=>{if(!names[v.dataset.peer])v.remove()});
+}
+const submit=(f,i,a)=>$(f).onsubmit=e=>{e.preventDefault();const v=$(i).value.trim();if(v){act(a,v);$(i).value=''}};
+submit('#addF','#url','add');submit('#chatF','#msg','chat');
+$('#rate').onchange=e=>act('rate',e.target.value);
+$('#color').onchange=e=>act('color',e.target.value);
+$('#lock').onchange=e=>act('lock',e.target.checked);
+document.querySelectorAll('[data-share]').forEach(b=>b.onclick=()=>share(b.dataset.share,b));
+EMOJI.forEach(x=>{const b=el('button',x);b.onclick=()=>act('react',x);$('#emo').append(b)});
+$('#invite').onclick=()=>navigator.clipboard.writeText(location.href).then(()=>status('Invite link copied'),()=>status('Copy the address bar to invite friends'));
+$('#nameIn').value=mem.get('name')||'';
+$('#lobby').onclose=()=>{me=$('#nameIn').value.trim()||'Guest';mem.set('name',me);start()};
+$('#lobby').showModal();
+</script>
+</html>
